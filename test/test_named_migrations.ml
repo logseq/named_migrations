@@ -7,9 +7,6 @@ let ok = function
   | Error (Storage_error s) -> failwith s
   | Error _ -> failwith "unexpected migration error"
 
-let existing () = Existing
-let unexpected () = failwith "unexpected detection"
-
 let step name =
   {
     name;
@@ -27,7 +24,7 @@ let with_file f =
       List.iter
         (fun suffix ->
           if Sys.file_exists (path ^ suffix) then Sys.remove (path ^ suffix))
-        [ ""; "-journal"; "-wal"; "-shm"; ".effects" ])
+        [ ""; "-journal"; "-wal"; "-shm"; ".effects"; ".legacy" ])
     (fun () -> f path)
 
 let sql path query =
@@ -43,27 +40,80 @@ let sql path query =
 
 let names path = sql path "SELECT name FROM migrations ORDER BY name"
 
-let fresh path =
+let append file =
+  Out_channel.with_open_gen [ Open_append; Open_creat; Open_binary ] 0o600 file
+    (fun oc -> output_string oc "x")
+
+let initial path =
   let env = ref [] in
   let first = [ step "one"; step "two" ] in
-  ok (run ~path ~env ~detect_install:(fun () -> Fresh) first);
-  check (!env = []) "fresh install ran historical callbacks";
-  check (names path = [ "one"; "two" ]) "missing baseline names";
+  ok (run ~path ~env first);
+  check (List.rev !env = [ "one"; "two" ]) "new database list order";
+  check (names path = [ "one"; "two" ]) "missing initial names";
   check
     (sql path "PRAGMA user_version" = [ "1" ])
     "missing initialization marker";
   let next = first @ [ step "three" ] in
-  ok (run ~path ~env ~detect_install:unexpected next);
-  ok (run ~path ~env ~detect_install:unexpected next);
-  check (!env = [ "three" ]) "new step should run once"
+  ok (run ~path ~env next);
+  ok (run ~path ~env next);
+  check
+    (List.rev !env = [ "one"; "two"; "three" ])
+    "existing names should be skipped and new step should run once"
 
-let upgrade initial path =
+let populated path =
+  ignore
+    (sql path
+       "CREATE TABLE migrations (name TEXT PRIMARY KEY NOT NULL); \
+        INSERT INTO migrations(name) VALUES ('old-a'), ('one'); \
+        PRAGMA user_version = 1");
   let env = ref [] in
-  let steps = [ step "z"; step "a"; step "don't-repeat" ] in
-  ok (run ~path ~env ~detect_install:(fun () -> initial) steps);
-  check (List.rev !env = [ "z"; "a"; "don't-repeat" ]) "upgrade order";
-  ok (run ~path ~env ~detect_install:unexpected [ step "a" ]);
-  check (List.length (names path) = 3) "unknown names discarded"
+  let steps = [ step "one"; step "new"; step "old-b" ] in
+  ok (run ~path ~env steps);
+  check
+    (List.rev !env = [ "new"; "old-b" ])
+    "populated ledger skipped recorded and ran missing names in order";
+  check
+    (names path = [ "new"; "old-a"; "old-b"; "one" ])
+    "populated ledger changed old names";
+  check (sql path "PRAGMA user_version" = [ "1" ]) "changed ledger version"
+
+let noop path =
+  let source = path ^ ".legacy" in
+  let calls = ref 0 in
+  let conditional =
+    {
+      name = "conditional";
+      run =
+        (fun () ->
+          incr calls;
+          if Sys.file_exists source then (
+            append source;
+            Ok ())
+          else Ok ());
+    }
+  in
+  ok (run ~path ~env:() [ conditional ]);
+  check
+    (!calls = 1 && names path = [ "conditional" ])
+    "successful no-op was not invoked once or recorded";
+  check (not (Sys.file_exists source)) "no-op created a legacy effect";
+  Out_channel.with_open_bin source (fun oc -> output_string oc "legacy");
+  ok (run ~path ~env:() [ conditional ]);
+  check (!calls = 1) "recorded no-op re-ran after source appeared";
+  check
+    (In_channel.with_open_bin source In_channel.input_all = "legacy")
+    "recorded no-op was not skipped after source appeared"
+
+let empty_added path =
+  ok (run ~path ~env:() []);
+  check (names path = []) "empty run recorded names";
+  check
+    (sql path "PRAGMA user_version" = [ "1" ])
+    "empty run lost ledger initialization";
+  let env = ref [] in
+  ok (run ~path ~env [ step "later" ]);
+  check (List.rev !env = [ "later" ]) "empty ledger lost added step";
+  check (names path = [ "later" ]) "added step was not recorded"
 
 let retry raises path =
   let env = ref [] in
@@ -73,56 +123,43 @@ let retry raises path =
       run = (fun _ -> if raises then failwith "boom" else Error "retry");
     }
   in
-  (match
-     run ~path ~env ~detect_install:existing [ step "a"; bad; step "c" ]
-   with
+  (match run ~path ~env [ step "a"; bad; step "c" ] with
   | Error (Migration_failed { name = "b"; _ }) -> ()
   | _ -> failwith "expected failure for b");
   check (!env = [ "a" ] && names path = [ "a" ]) "partial progress";
-  ok
-    (run ~path ~env ~detect_install:unexpected [ step "a"; step "b"; step "c" ]);
+  ok (run ~path ~env [ step "a"; step "b"; step "c" ]);
   check (List.rev !env = [ "a"; "b"; "c" ]) "retry only missing steps"
 
 let invalid path =
   let call names =
-    run ~path ~env:(ref []) ~detect_install:unexpected (List.map step names)
+    run ~path ~env:(ref []) (List.map step names)
   in
   check (call [ "a"; "a" ] = Error (Duplicate_name "a")) "duplicate";
   check (call [ "a"; " " ] = Error (Invalid_name " ")) "blank name";
   check (not (Sys.file_exists path)) "invalid registry touched disk"
 
-let detection path =
-  (match run ~path ~env:() ~detect_install:unexpected [] with
-  | Error (Detection_failed _) -> ()
-  | _ -> failwith "detector exception");
-  check (sql path "PRAGMA user_version" = [ "0" ]) "failed initialization";
-  ok (run ~path ~env:() ~detect_install:existing []);
-  let env = ref [] in
-  ok (run ~path ~env ~detect_install:unexpected [ step "later" ]);
-  check (!env = [ "later" ]) "empty registry lost initialization"
-
 let basic () =
   List.iter
     (fun test -> with_file test)
     [
-      fresh;
-      upgrade Existing;
-      upgrade Unknown;
+      initial;
+      populated;
+      noop;
+      empty_added;
       retry false;
       retry true;
       invalid;
-      detection;
     ]
 
 let storage_failure path =
   let env = ref [] in
-  let call () = run ~path ~env ~detect_install:existing [ step "effect" ] in
+  let call () = run ~path ~env [ step "effect" ] in
   let expect_error () =
     match call () with
     | Error (Storage_error _) -> ()
     | _ -> failwith "expected storage error"
   in
-  ok (run ~path ~env ~detect_install:existing []);
+  ok (run ~path ~env []);
   ignore
     (sql path
        "CREATE TRIGGER reject BEFORE INSERT ON migrations BEGIN SELECT \
@@ -141,9 +178,7 @@ let storage_failure path =
           Ok ());
     }
   in
-  let call_ignored () =
-    run ~path ~env ~detect_install:existing [ ignored ]
-  in
+  let call_ignored () = run ~path ~env [ ignored ] in
   ignore
     (sql path
        "CREATE TRIGGER ignore BEFORE INSERT ON migrations BEGIN SELECT \
@@ -189,10 +224,6 @@ let wait pid status =
       | Unix.WEXITED n -> Printf.sprintf "exit %d" n
       | Unix.WSIGNALED n | Unix.WSTOPPED n -> Printf.sprintf "signal %d" n)
 
-let append file =
-  Out_channel.with_open_gen [ Open_append; Open_creat; Open_binary ] 0o600 file
-    (fun oc -> output_string oc "x")
-
 let recover path crash =
   let file = path ^ ".effects" in
   let callback () =
@@ -203,7 +234,7 @@ let recover path crash =
     Ok ()
   in
   ok
-    (run ~path ~env:() ~detect_install:existing
+    (run ~path ~env:()
        [ { name = "recover"; run = callback } ])
 
 let interruption path =
@@ -222,7 +253,7 @@ let race path =
     Ok ()
   in
   ok
-    (run ~path ~env:() ~detect_install:existing
+    (run ~path ~env:()
        [ { name = "race"; run = callback } ])
 
 let concurrency path =

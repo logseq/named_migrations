@@ -18,22 +18,24 @@ opam lint named_migrations.opam
 ```ocaml
 open Named_migrations
 
-let log message = print_endline ("migrated: " ^ message)
+type env = { log : string -> unit; legacy_default_view : bool }
 
-let steps : (string -> unit) migration list =
+let steps : env migration list =
   [
     {
       name = "journal-preference-default-view";
       run =
-        (fun log ->
-          log "journal-preference-default-view";
-          Ok ());
+        (fun env ->
+          if env.legacy_default_view then (
+            env.log "journal-preference-default-view";
+            Ok ())
+          else Ok ());
     };
     {
       name = "journal-preference-timeline-density";
       run =
-        (fun log ->
-          log "journal-preference-timeline-density";
+        (fun env ->
+          env.log "journal-preference-timeline-density";
           Ok ());
     };
   ]
@@ -50,8 +52,9 @@ let () =
   Fun.protect
     ~finally:(fun () -> cleanup path)
     (fun () ->
+      let env = { log = print_endline; legacy_default_view = false } in
       let migrate () =
-        match run ~path ~env:log ~detect_install:(fun () -> Existing) steps with
+        match run ~path ~env steps with
         | Ok () -> ()
         | Error _ -> exit 1
       in
@@ -69,27 +72,26 @@ dune exec example/example.exe
 It prints:
 
 ```text
-migrated: journal-preference-default-view
 migrated: journal-preference-timeline-density
 second run
 ```
 
-The first run records both names in the ledger after their callbacks succeed.
-The second run uses the same file, reads the ledger, and skips both callbacks.
+The first callback finds no legacy default view, so it returns `Ok ()` without
+doing work. The runner records it as successful anyway. The second callback
+does work and is recorded after returning `Ok ()`. The second run reads the
+ledger and skips both callbacks, so it prints nothing after `second run`.
 
 ## Behavior
 
 The ledger is one table, `migrations(name TEXT PRIMARY KEY NOT NULL)`, with
-`PRAGMA user_version = 1`.
+`PRAGMA user_version = 1`. A new or nonexistent database gets that ledger, and
+all supplied migration callbacks run in list order. An empty first run creates
+the empty ledger, so a step added later still runs. Existing version 1 ledgers
+keep their old records, and only missing names run.
 
-`Fresh` records every supplied migration name in one transaction without
-calling the callbacks. Choose `Fresh` only when detection has confirmed that
-the installation already has the current defaults and schema for every supplied
-name. An older installation misclassified as `Fresh` skips its missing
-callbacks. Use `Unknown` when detection cannot confirm the installation state.
-`Existing` and `Unknown` create the ledger when needed, then run missing
-callbacks in list order. The first error stops execution and returns
-`Migration_failed`.
+Each callback decides whether work is needed. Returning `Ok ()` records the
+name even if the callback found nothing to do, and later runs skip it. The first
+error stops execution and returns `Migration_failed`.
 
 Migration names are persistent ledger identities. Keep names stable across
 releases. Renaming a step leaves its old record behind and makes the new name
@@ -106,10 +108,7 @@ callback. Finish durable external writes before returning `Ok ()`, and make
 callbacks idempotent. A crash or record failure after an external write causes
 that callback to run again on retry.
 
-Detection runs once while initializing an unversioned ledger. An exception from
-the detector returns `Detection_failed` and leaves the ledger uninitialized.
 The runner refuses nonempty unversioned databases, malformed ledger tables, and
-unsupported `user_version` values. Pass a persistent file path, not
-`:memory:`.
+unsupported `user_version` values. Pass a persistent file path, not `:memory:`.
 
 See `lib/named_migrations.mli` for the public interface.

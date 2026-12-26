@@ -1,21 +1,23 @@
 open Named_migrations
 
-let log message = print_endline ("migrated: " ^ message)
+type env = { log : string -> unit; legacy_default_view : bool }
 
-let steps : (string -> unit) migration list =
+let steps : env migration list =
   [
     {
       name = "journal-preference-default-view";
       run =
-        (fun log ->
-          log "journal-preference-default-view";
-          Ok ());
+        (fun env ->
+          if env.legacy_default_view then (
+            env.log "journal-preference-default-view";
+            Ok ())
+          else Ok ());
     };
     {
       name = "journal-preference-timeline-density";
       run =
-        (fun log ->
-          log "journal-preference-timeline-density";
+        (fun env ->
+          env.log "journal-preference-timeline-density";
           Ok ());
     };
   ]
@@ -32,8 +34,9 @@ let () =
   Fun.protect
     ~finally:(fun () -> cleanup path)
     (fun () ->
+      let env = { log = print_endline; legacy_default_view = false } in
       let migrate () =
-        match run ~path ~env:log ~detect_install:(fun () -> Existing) steps with
+        match run ~path ~env steps with
         | Ok () -> ()
         | Error _ -> exit 1
       in

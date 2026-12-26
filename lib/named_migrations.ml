@@ -1,11 +1,9 @@
-type install_state = Fresh | Existing | Unknown
 type 'env migration = { name : string; run : 'env -> (unit, string) result }
 
 type error =
   | Invalid_name of string
   | Duplicate_name of string
   | Storage_error of string
-  | Detection_failed of string
   | Migration_failed of { name : string; message : string }
 
 module Names = Set.Make (String)
@@ -70,20 +68,13 @@ let version db =
   | (0 | 1) as v -> v
   | v -> storage (Printf.sprintf "Unsupported ledger version %d" v)
 
-let initialize db detect_install migrations =
+let initialize db =
   if version db = 0 then
     transaction db (fun () ->
         if version db = 0 then (
           if scalar db "SELECT count(*) FROM sqlite_master" <> 0 then
             storage "Refusing to initialize a nonempty unversioned database";
-          let state =
-            try detect_install ()
-            with exn -> stop (Detection_failed (Printexc.to_string exn))
-          in
           exec db "CREATE TABLE migrations (name TEXT PRIMARY KEY NOT NULL)";
-          (match state with
-          | Fresh -> List.iter (fun m -> record db m.name) migrations
-          | Existing | Unknown -> ());
           exec db "PRAGMA user_version = 1"))
 
 let completed db =
@@ -114,7 +105,7 @@ let run_one db env { name; run } =
         | Ok () -> record db name
         | Error message -> stop (Migration_failed { name; message }))
 
-let run ~path ~env ~detect_install migrations =
+let run ~path ~env migrations =
   try
     validate migrations;
     if path = "" || path = ":memory:" || String.contains path '\000' then
@@ -124,7 +115,7 @@ let run ~path ~env ~detect_install migrations =
       ~finally:(fun () -> ignore (Db.db_close db))
       (fun () ->
         Db.busy_timeout db 5000;
-        initialize db detect_install migrations;
+        initialize db;
         let done_names = completed db in
         List.iter
           (fun m -> if not (Names.mem m.name done_names) then run_one db env m)

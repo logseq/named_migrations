@@ -184,6 +184,25 @@ let non_binary_collation path =
       check (names path = [ "old" ]) "non-BINARY ledger changed")
     schemas
 
+let column_nocase_binary_pk path =
+  ignore
+    (sql path
+       "CREATE TABLE migrations (name TEXT NOT NULL COLLATE NOCASE, \
+        PRIMARY KEY(name COLLATE BINARY)); PRAGMA user_version=1");
+  let env = ref [] in
+  let steps = [ step "Save"; step "save" ] in
+  ok (run ~path ~env steps);
+  check
+    (List.rev !env = [ "Save"; "save" ])
+    "NOCASE column skipped distinct case";
+  check
+    (names path = [ "Save"; "save" ])
+    "NOCASE column lost distinct case";
+  ok (run ~path ~env steps);
+  check
+    (List.rev !env = [ "Save"; "save" ])
+    "NOCASE column recorded names ran again"
+
 let after_insert_delete path =
   ok (run ~path ~env:() []);
   ignore
@@ -247,6 +266,7 @@ let basic () =
       uri;
       case_sensitive;
       non_binary_collation;
+      column_nocase_binary_pk;
       after_insert_delete;
       legacy_invalid_names;
     ]

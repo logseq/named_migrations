@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite headers
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: ocaml-base-compiler.5.5.2
+      - name: Install dependencies
+        run: opam install . --deps-only --with-test
+      - name: Build and test
+        run: |
+          opam exec -- dune build @all
+          opam exec -- dune runtest --force
+      - name: Lint opam metadata
+        run: opam lint named_migrations.opam

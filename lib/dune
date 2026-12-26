@@ -1,0 +1,3 @@
+(library
+ (public_name named_migrations)
+ (libraries sqlite3))

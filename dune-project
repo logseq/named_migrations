@@ -1,0 +1,15 @@
+(lang dune 3.17)
+(name named_migrations)
+(version 0.1.0)
+(generate_opam_files true)
+(source (github logseq/named_migrations))
+(license MIT)
+(authors "Logseq")
+(maintainers "Logseq <hello@logseq.com>")
+(package
+ (name named_migrations)
+ (synopsis "Named, restartable app data migrations backed by SQLite")
+ (description "A per-installation migration ledger for Logseq Journal and Mobile app-level persistence.")
+ (depends
+  (ocaml (>= 5.0))
+  (sqlite3 (>= 5.4.0))))

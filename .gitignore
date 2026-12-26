@@ -1,0 +1,11 @@
+.DS_Store
+_build/
+_opam/
+*.install
+.merlin
+.merlin-exist-*
+*.coverage
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

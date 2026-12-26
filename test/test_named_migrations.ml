@@ -138,6 +138,101 @@ let invalid path =
   check (call [ "a"; " " ] = Error (Invalid_name " ")) "blank name";
   check (not (Sys.file_exists path)) "invalid registry touched disk"
 
+let uri path =
+  let env = ref [] in
+  List.iter
+    (fun uri_path ->
+      match run ~path:uri_path ~env [ step "a" ] with
+      | Error (Storage_error _) -> ()
+      | _ -> failwith ("expected URI path storage error: " ^ uri_path))
+    [ "file::memory:?cache=shared"; "file:ledger?mode=memory"; "file:" ^ path ];
+  check (!env = []) "URI path ran a callback";
+  check (not (Sys.file_exists path)) "URI path touched disk"
+
+let case_sensitive path =
+  let env = ref [] in
+  let steps = [ step "Save"; step "save" ] in
+  ok (run ~path ~env steps);
+  check (List.rev !env = [ "Save"; "save" ]) "case-sensitive names collided";
+  check
+    (names path = [ "Save"; "save" ])
+    "case-sensitive names not stored distinctly";
+  ok (run ~path ~env steps);
+  check
+    (List.rev !env = [ "Save"; "save" ])
+    "case-sensitive recorded names ran again"
+
+let non_binary_collation path =
+  let schemas =
+    [
+      "CREATE TABLE migrations (name TEXT PRIMARY KEY NOT NULL COLLATE \
+       NOCASE); INSERT INTO migrations(name) VALUES ('old'); PRAGMA \
+       user_version=1";
+      "CREATE TABLE migrations (name TEXT NOT NULL, PRIMARY KEY(name COLLATE \
+       RTRIM)); INSERT INTO migrations(name) VALUES ('old'); PRAGMA \
+       user_version=1";
+    ]
+  in
+  List.iter
+    (fun setup ->
+      ignore (sql path ("DROP TABLE IF EXISTS migrations; " ^ setup));
+      let env = ref [] in
+      (match run ~path ~env [ step "Save"; step "save" ] with
+      | Error (Storage_error _) -> ()
+      | _ -> failwith "expected non-BINARY collation storage error");
+      check (!env = []) "non-BINARY ledger ran a callback";
+      check (names path = [ "old" ]) "non-BINARY ledger changed")
+    schemas
+
+let after_insert_delete path =
+  ok (run ~path ~env:() []);
+  ignore
+    (sql path
+       "CREATE TRIGGER omit AFTER INSERT ON migrations BEGIN DELETE FROM \
+        migrations WHERE name=NEW.name; END");
+  let env = ref [] in
+  let call () = run ~path ~env [ step "a" ] in
+  (match call () with
+  | Error (Storage_error _) -> ()
+  | _ -> failwith "expected deleted record storage error");
+  check
+    (List.rev !env = [ "a" ] && names path = [])
+    "AFTER INSERT deletion recorded or skipped callback";
+  (match call () with
+  | Error (Storage_error _) -> ()
+  | _ -> failwith "expected persistent deleted record storage error");
+  check
+    (List.rev !env = [ "a"; "a" ] && names path = [])
+    "AFTER INSERT deletion retry ran wrong callbacks";
+  ignore (sql path "DROP TRIGGER omit");
+  ok (call ());
+  check
+    (List.rev !env = [ "a"; "a"; "a" ] && names path = [ "a" ])
+    "missing retry after AFTER INSERT deletion"
+
+let legacy_invalid_names path =
+  let reject row =
+    ignore
+      (sql path
+         ("DROP TABLE IF EXISTS migrations; CREATE TABLE migrations \
+           (name TEXT PRIMARY KEY NOT NULL); PRAGMA user_version=1; INSERT \
+           INTO migrations(name) VALUES ("
+        ^ row ^ ")"));
+    let env = ref [] in
+    (match run ~path ~env [ step "a" ] with
+    | Error (Storage_error _) -> ()
+    | _ -> failwith ("expected invalid stored name storage error: " ^ row));
+    check (!env = []) ("invalid stored name ran callback: " ^ row);
+    check
+      (List.length (names path) = 1)
+      ("invalid stored name changed ledger: " ^ row)
+  in
+  reject "'a'||char(0)||'b'";
+  reject "''";
+  reject "' a'";
+  reject "'a '";
+  reject "CAST('a' AS BLOB)"
+
 let basic () =
   List.iter
     (fun test -> with_file test)
@@ -149,6 +244,11 @@ let basic () =
       retry false;
       retry true;
       invalid;
+      uri;
+      case_sensitive;
+      non_binary_collation;
+      after_insert_delete;
+      legacy_invalid_names;
     ]
 
 let storage_failure path =

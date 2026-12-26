@@ -14,12 +14,14 @@ exception Stop of error
 let stop error = raise (Stop error)
 let storage message = stop (Storage_error message)
 
+let valid_name name =
+  name <> "" && String.trim name = name && not (String.contains name '\000')
+
 let validate migrations =
   ignore
     (List.fold_left
        (fun seen { name; _ } ->
-         if name = "" || String.trim name <> name || String.contains name '\000'
-         then stop (Invalid_name name);
+         if not (valid_name name) then stop (Invalid_name name);
          if Names.mem name seen then stop (Duplicate_name name);
          Names.add name seen)
        Names.empty migrations)
@@ -46,15 +48,6 @@ let transaction db f =
     ignore (Db.exec db "ROLLBACK");
     raise exn
 
-let record db name =
-  statement db "INSERT INTO migrations(name) VALUES (?)" (fun stmt ->
-      check db (Db.bind_text stmt 1 name);
-      match Db.step stmt with
-      | Db.Rc.DONE ->
-          if Db.changes db <> 1 then
-            storage "Migration record was not inserted"
-      | _ -> storage (Db.errmsg db))
-
 let recorded db name =
   statement db "SELECT 1 FROM migrations WHERE name = ?" (fun stmt ->
       check db (Db.bind_text stmt 1 name);
@@ -62,6 +55,16 @@ let recorded db name =
       | Db.Rc.ROW -> true
       | Db.Rc.DONE -> false
       | _ -> storage (Db.errmsg db))
+
+let record db name =
+  statement db "INSERT INTO migrations(name) VALUES (?)" (fun stmt ->
+      check db (Db.bind_text stmt 1 name);
+      match Db.step stmt with
+      | Db.Rc.DONE ->
+          if Db.changes db <> 1 then
+            storage "Migration record was not inserted"
+      | _ -> storage (Db.errmsg db));
+  if not (recorded db name) then storage "Migration record was not inserted"
 
 let version db =
   match scalar db "PRAGMA user_version" with
@@ -89,11 +92,31 @@ let completed db =
          ("SELECT count(*) FROM " ^ columns
         ^ {| WHERE name='name' AND upper(type)='TEXT' AND pk=1 AND "notnull"=1|})
        <> 1
+    || scalar db
+         {| SELECT count(*) FROM pragma_index_list('migrations') AS il
+            JOIN pragma_index_xinfo(il.name) AS ix
+            WHERE il.origin = 'pk' AND ix.key = 1
+              AND ix.name = 'name' AND ix.coll = 'BINARY' |}
+       <> 1
   then storage "Invalid migrations table";
   let names = ref Names.empty in
-  check db
-    (Db.exec db "SELECT name FROM migrations" ~cb:(fun row _ ->
-         names := Names.add (Option.get row.(0)) !names));
+  statement db "SELECT name FROM migrations" (fun stmt ->
+      let rec loop () =
+        match Db.step stmt with
+        | Db.Rc.ROW ->
+            let name =
+              match Db.column stmt 0 with
+              | Db.Data.TEXT name -> name
+              | _ -> storage "Invalid migration name in ledger"
+            in
+            if not (valid_name name) then
+              storage "Invalid migration name in ledger";
+            names := Names.add name !names;
+            loop ()
+        | Db.Rc.DONE -> ()
+        | _ -> storage (Db.errmsg db)
+      in
+      loop ());
   !names
 
 let run_one db env { name; run } =
@@ -108,8 +131,10 @@ let run_one db env { name; run } =
 let run ~path ~env migrations =
   try
     validate migrations;
-    if path = "" || path = ":memory:" || String.contains path '\000' then
-      storage "Expected a persistent ledger path";
+    if
+      path = "" || path = ":memory:" || String.contains path '\000'
+      || String.starts_with ~prefix:"file:" path
+    then storage "Expected a persistent ledger path";
     let db = Db.db_open path in
     Fun.protect
       ~finally:(fun () -> ignore (Db.db_close db))

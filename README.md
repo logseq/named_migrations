@@ -91,7 +91,7 @@ keep their old records, and only missing names run.
 
 Each callback decides whether work is needed. Returning `Ok ()` records the
 name even if the callback found nothing to do, and later runs skip it. The first
-error stops execution and returns `Migration_failed`.
+error stops execution.
 
 Migration names are persistent ledger identities. Keep names stable across
 releases. Renaming a step leaves its old record behind and makes the new name
@@ -102,13 +102,39 @@ transaction. The runner sets SQLite's busy timeout to 5000 ms. If another
 writer holds the lock longer, the call returns `Storage_error` and can be
 retried.
 
-After a callback returns `Ok ()`, the runner records its name and commits the
-ledger transaction. That commit does not roll back external writes made by the
-callback. Finish durable external writes before returning `Ok ()`, and make
-callbacks idempotent. A crash or record failure after an external write causes
-that callback to run again on retry.
+After a callback returns `Ok ()`, the runner records its name and checks that
+the row still exists before committing the ledger transaction. If the record
+cannot be inserted or does not persist, the transaction rolls back and the
+callback runs again on retry. That rollback does not undo external writes made
+by the callback. Finish durable external writes before returning `Ok ()`, and
+make callbacks idempotent. A crash or record failure after an external write
+causes that callback to run again on retry.
 
-The runner refuses nonempty unversioned databases, malformed ledger tables, and
-unsupported `user_version` values. Pass a persistent file path, not `:memory:`.
+The ledger must have a `name` primary key using `BINARY` collation, so names
+are case-sensitive and compare exactly. Incoming and legacy stored names must
+be nonempty text without leading or trailing whitespace or NUL bytes. The
+runner refuses nonempty unversioned databases, malformed ledger tables,
+unsupported `user_version` values, invalid stored names, and ledger edits that
+delete the inserted record. Pass a persistent file path, not `:memory:` or a
+`file:` SQLite URI.
+
+## Errors
+
+`run` returns `Error` with one of four variants:
+
+- `Invalid_name name`: a supplied migration name is empty, has leading or
+trailing whitespace, or contains a NUL byte. No database is opened.
+- `Duplicate_name name`: the supplied migration list repeats a name. No
+database is opened.
+- `Storage_error message`: the path is empty, `:memory:`, contains a NUL byte,
+or uses a `file:` URI; the database cannot be opened, initialized, or
+validated (including malformed or non-`BINARY` ledger tables, unsupported
+`user_version`, or invalid stored names); recording completion fails or does
+not persist; or SQLite reports another error such as a busy lock. Ledger
+validation failures return `Storage_error` before callbacks run.
+- `Migration_failed { name; message }`: the callback for `name` returned
+`Error message` or raised an exception (whose printed form becomes `message`).
+Earlier successful steps stay recorded, the failed step is not recorded, and
+it runs again on retry.
 
 See `lib/named_migrations.mli` for the public interface.

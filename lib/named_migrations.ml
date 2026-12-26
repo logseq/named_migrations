@@ -49,7 +49,8 @@ let transaction db f =
     raise exn
 
 let recorded db name =
-  statement db "SELECT 1 FROM migrations WHERE name = ?" (fun stmt ->
+  statement db "SELECT 1 FROM migrations WHERE name = ? COLLATE BINARY"
+    (fun stmt ->
       check db (Db.bind_text stmt 1 name);
       match Db.step stmt with
       | Db.Rc.ROW -> true
